@@ -8,8 +8,10 @@ import (
 	"path/filepath"
 	"strings"
 
+	harvesterv1 "github.com/harvester/harvester/pkg/apis/harvesterhci.io/v1beta1"
 	harvesterclientset "github.com/harvester/harvester/pkg/generated/clientset/versioned"
 	corev1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/clientcmd"
@@ -52,7 +54,7 @@ func run(args []string) error {
 
 	switch flags.Arg(0) {
 	case "vm":
-		return handleVMCommand(flags.Args()[1:])
+		return handleVMCommand(flags.Args()[1:], *kubeconfig)
 	case "nodes":
 		client, err := newHarvesterClient(*kubeconfig)
 		if err != nil {
@@ -91,7 +93,7 @@ func newHarvesterClient(kubeconfig string) (*harvesterclientset.Clientset, error
 	return client, nil
 }
 
-func handleVMCommand(args []string) error {
+func handleVMCommand(args []string, kubeconfig string) error {
 	if len(args) == 0 {
 		printVMUsage(os.Stderr)
 		return fmt.Errorf("missing vm command")
@@ -99,7 +101,7 @@ func handleVMCommand(args []string) error {
 
 	switch args[0] {
 	case "create":
-		return handleVMCreate(args[1:])
+		return handleVMCreate(args[1:], kubeconfig)
 	default:
 		printVMUsage(os.Stderr)
 		return fmt.Errorf("unknown vm command %q", args[0])
@@ -113,7 +115,7 @@ func printVMUsage(output *os.File) {
 	fmt.Fprintf(output, "  create   Create a simple VM from a Harvester VM image\n")
 }
 
-func handleVMCreate(args []string) error {
+func handleVMCreate(args []string, kubeconfig string) error {
 	var opts vmCreateOptions
 
 	flags := flag.NewFlagSet("harvester-client vm create", flag.ContinueOnError)
@@ -146,7 +148,21 @@ func handleVMCreate(args []string) error {
 		return err
 	}
 
-	return fmt.Errorf("vm create command parsing is ready; VM creation will be implemented in the next task")
+	client, err := newHarvesterClient(kubeconfig)
+	if err != nil {
+		return err
+	}
+
+	resources, err := discoverVMCreateResources(context.Background(), client, opts)
+	if err != nil {
+		return err
+	}
+
+	fmt.Printf("VM image: %s/%s\n", resources.image.Namespace, resources.image.Name)
+	fmt.Printf("Image backend: %s\n", resources.image.Spec.Backend)
+	fmt.Printf("Resolved StorageClass: %s\n", resources.storageClass.Name)
+
+	return fmt.Errorf("vm create supporting resources are ready; VM object creation will be implemented in the next task")
 }
 
 type vmCreateOptions struct {
@@ -161,6 +177,11 @@ type vmCreateOptions struct {
 	start            bool
 	dryRun           bool
 	sshPublicKey     string
+}
+
+type vmCreateResources struct {
+	image        *harvesterv1.VirtualMachineImage
+	storageClass *storagev1.StorageClass
 }
 
 func (o *vmCreateOptions) validate() error {
@@ -205,6 +226,60 @@ func (o *vmCreateOptions) validate() error {
 	}
 
 	return nil
+}
+
+func discoverVMCreateResources(ctx context.Context, client *harvesterclientset.Clientset, opts vmCreateOptions) (*vmCreateResources, error) {
+	image, err := client.HarvesterhciV1beta1().
+		VirtualMachineImages(opts.imageNamespace).
+		Get(ctx, opts.image, metav1.GetOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("get VM image %s/%s: %w", opts.imageNamespace, opts.image, err)
+	}
+
+	if !isVMImageImported(image) {
+		return nil, fmt.Errorf("VM image %s/%s is not imported and ready", image.Namespace, image.Name)
+	}
+
+	storageClassName, err := resolveImageStorageClassName(image)
+	if err != nil {
+		return nil, err
+	}
+
+	storageClass, err := client.StorageV1().
+		StorageClasses().
+		Get(ctx, storageClassName, metav1.GetOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("get StorageClass %q for VM image %s/%s: %w", storageClassName, image.Namespace, image.Name, err)
+	}
+
+	return &vmCreateResources{
+		image:        image,
+		storageClass: storageClass,
+	}, nil
+}
+
+func isVMImageImported(image *harvesterv1.VirtualMachineImage) bool {
+	for _, condition := range image.Status.Conditions {
+		if string(condition.Type) == string(harvesterv1.ImageImported) && condition.Status == corev1.ConditionTrue {
+			return true
+		}
+	}
+
+	return false
+}
+
+func resolveImageStorageClassName(image *harvesterv1.VirtualMachineImage) (string, error) {
+	if image.Status.StorageClassName != "" {
+		return image.Status.StorageClassName, nil
+	}
+	if image.Spec.Backend == harvesterv1.VMIBackendCDI && image.Spec.TargetStorageClassName != "" {
+		return image.Spec.TargetStorageClassName, nil
+	}
+	if image.Status.TargetStorageClassName != "" {
+		return image.Status.TargetStorageClassName, nil
+	}
+
+	return "", fmt.Errorf("VM image %s/%s does not expose a usable StorageClass", image.Namespace, image.Name)
 }
 
 func listNodes(ctx context.Context, client *harvesterclientset.Clientset) error {
