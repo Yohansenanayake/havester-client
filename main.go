@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	harvesterclientset "github.com/harvester/harvester/pkg/generated/clientset/versioned"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/clientcmd"
 )
@@ -26,14 +28,20 @@ func run(args []string) error {
 
 	flags.Usage = func() {
 		fmt.Fprintf(flags.Output(), "Usage:\n")
-		fmt.Fprintf(flags.Output(), "  harvester-client [--kubeconfig path] nodes\n\n")
+		fmt.Fprintf(flags.Output(), "  harvester-client [--kubeconfig path] <command>\n\n")
 		fmt.Fprintf(flags.Output(), "Commands:\n")
-		fmt.Fprintf(flags.Output(), "  nodes    List Kubernetes nodes through the Harvester generated clientset\n\n")
+		fmt.Fprintf(flags.Output(), "  nodes             List Kubernetes nodes through the Harvester generated clientset\n")
+		fmt.Fprintf(flags.Output(), "  vmimages          List VM images through the Harvester generated clientset\n")
+		fmt.Fprintf(flags.Output(), "  clusterNetworks   List cluster networks through the Harvester generated clientset\n")
+		fmt.Fprintf(flags.Output(), "  vm create         Create a simple VM from a Harvester VM image\n\n")
 		fmt.Fprintf(flags.Output(), "Flags:\n")
 		flags.PrintDefaults()
 	}
 
 	if err := flags.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return nil
+		}
 		return err
 	}
 
@@ -42,23 +50,161 @@ func run(args []string) error {
 		return fmt.Errorf("missing command")
 	}
 
-	config, err := clientcmd.BuildConfigFromFlags("", *kubeconfig)
-	if err != nil {
-		return fmt.Errorf("build kubeconfig from %q: %w", *kubeconfig, err)
-	}
-
-	client, err := harvesterclientset.NewForConfig(config)
-	if err != nil {
-		return fmt.Errorf("create Harvester generated clientset: %w", err)
-	}
-
 	switch flags.Arg(0) {
+	case "vm":
+		return handleVMCommand(flags.Args()[1:])
 	case "nodes":
+		client, err := newHarvesterClient(*kubeconfig)
+		if err != nil {
+			return err
+		}
 		return listNodes(context.Background(), client)
+	case "clusterNetworks":
+		client, err := newHarvesterClient(*kubeconfig)
+		if err != nil {
+			return err
+		}
+		return listClusterNetworks(context.Background(), client)
+	case "vmimages":
+		client, err := newHarvesterClient(*kubeconfig)
+		if err != nil {
+			return err
+		}
+		return listVMImages(context.Background(), client)
 	default:
 		flags.Usage()
 		return fmt.Errorf("unknown command %q", flags.Arg(0))
 	}
+}
+
+func newHarvesterClient(kubeconfig string) (*harvesterclientset.Clientset, error) {
+	config, err := clientcmd.BuildConfigFromFlags("", kubeconfig)
+	if err != nil {
+		return nil, fmt.Errorf("build kubeconfig from %q: %w", kubeconfig, err)
+	}
+
+	client, err := harvesterclientset.NewForConfig(config)
+	if err != nil {
+		return nil, fmt.Errorf("create Harvester generated clientset: %w", err)
+	}
+
+	return client, nil
+}
+
+func handleVMCommand(args []string) error {
+	if len(args) == 0 {
+		printVMUsage(os.Stderr)
+		return fmt.Errorf("missing vm command")
+	}
+
+	switch args[0] {
+	case "create":
+		return handleVMCreate(args[1:])
+	default:
+		printVMUsage(os.Stderr)
+		return fmt.Errorf("unknown vm command %q", args[0])
+	}
+}
+
+func printVMUsage(output *os.File) {
+	fmt.Fprintf(output, "Usage:\n")
+	fmt.Fprintf(output, "  harvester-client vm create [flags]\n\n")
+	fmt.Fprintf(output, "Commands:\n")
+	fmt.Fprintf(output, "  create   Create a simple VM from a Harvester VM image\n")
+}
+
+func handleVMCreate(args []string) error {
+	var opts vmCreateOptions
+
+	flags := flag.NewFlagSet("harvester-client vm create", flag.ContinueOnError)
+	flags.StringVar(&opts.name, "name", "", "VM name")
+	flags.StringVar(&opts.namespace, "namespace", "default", "VM namespace")
+	flags.StringVar(&opts.image, "image", "", "Harvester VirtualMachineImage name")
+	flags.StringVar(&opts.imageNamespace, "image-namespace", "", "VirtualMachineImage namespace; defaults to --namespace")
+	flags.IntVar(&opts.cpu, "cpu", 1, "number of CPU cores")
+	flags.StringVar(&opts.memory, "memory", "1Gi", "VM memory limit")
+	flags.StringVar(&opts.diskSize, "disk-size", "10Gi", "root disk size")
+	flags.StringVar(&opts.sshPublicKeyFile, "ssh-public-key-file", "", "path to an SSH public key for cloud-init")
+	flags.BoolVar(&opts.start, "start", false, "start the VM after creation")
+	flags.BoolVar(&opts.dryRun, "dry-run", false, "print the VM object without creating it")
+
+	flags.Usage = func() {
+		fmt.Fprintf(flags.Output(), "Usage:\n")
+		fmt.Fprintf(flags.Output(), "  harvester-client vm create --name demo-vm --image ubuntu-image [flags]\n\n")
+		fmt.Fprintf(flags.Output(), "Flags:\n")
+		flags.PrintDefaults()
+	}
+
+	if err := flags.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return nil
+		}
+		return err
+	}
+
+	if err := opts.validate(); err != nil {
+		return err
+	}
+
+	return fmt.Errorf("vm create command parsing is ready; VM creation will be implemented in the next task")
+}
+
+type vmCreateOptions struct {
+	name             string
+	namespace        string
+	image            string
+	imageNamespace   string
+	cpu              int
+	memory           string
+	diskSize         string
+	sshPublicKeyFile string
+	start            bool
+	dryRun           bool
+	sshPublicKey     string
+}
+
+func (o *vmCreateOptions) validate() error {
+	o.name = strings.TrimSpace(o.name)
+	o.namespace = strings.TrimSpace(o.namespace)
+	o.image = strings.TrimSpace(o.image)
+	o.imageNamespace = strings.TrimSpace(o.imageNamespace)
+	o.memory = strings.TrimSpace(o.memory)
+	o.diskSize = strings.TrimSpace(o.diskSize)
+	o.sshPublicKeyFile = strings.TrimSpace(o.sshPublicKeyFile)
+
+	if o.name == "" {
+		return fmt.Errorf("--name is required")
+	}
+	if o.image == "" {
+		return fmt.Errorf("--image is required")
+	}
+	if o.namespace == "" {
+		return fmt.Errorf("--namespace cannot be empty")
+	}
+	if o.imageNamespace == "" {
+		o.imageNamespace = o.namespace
+	}
+	if o.cpu < 1 {
+		return fmt.Errorf("--cpu must be 1 or greater")
+	}
+	if _, err := resource.ParseQuantity(o.memory); err != nil {
+		return fmt.Errorf("parse --memory %q: %w", o.memory, err)
+	}
+	if _, err := resource.ParseQuantity(o.diskSize); err != nil {
+		return fmt.Errorf("parse --disk-size %q: %w", o.diskSize, err)
+	}
+	if o.sshPublicKeyFile != "" {
+		key, err := os.ReadFile(o.sshPublicKeyFile)
+		if err != nil {
+			return fmt.Errorf("read --ssh-public-key-file %q: %w", o.sshPublicKeyFile, err)
+		}
+		o.sshPublicKey = strings.TrimSpace(string(key))
+		if o.sshPublicKey == "" {
+			return fmt.Errorf("--ssh-public-key-file %q is empty", o.sshPublicKeyFile)
+		}
+	}
+
+	return nil
 }
 
 func listNodes(ctx context.Context, client *harvesterclientset.Clientset) error {
@@ -83,6 +229,30 @@ func nodeReadyStatus(conditions []corev1.NodeCondition) string {
 	}
 
 	return "Unknown"
+}
+
+func listClusterNetworks(ctx context.Context, client *harvesterclientset.Clientset) error {
+	networks, err := client.NetworkV1beta1().ClusterNetworks().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return fmt.Errorf("list ClusterNetworks: %w\n", err)
+	}
+
+	for _, network := range networks.Items {
+		fmt.Printf("Cluster Network Name: %v\n", network.Name)
+	}
+
+	return nil
+}
+
+func listVMImages(ctx context.Context, client *harvesterclientset.Clientset) error {
+	images, err := client.HarvesterhciV1beta1().VirtualMachineImages("default").List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return fmt.Errorf("List VM Images: %v", err)
+	}
+	for _, img := range images.Items {
+		fmt.Printf("VM Image Name: %v\n", img.Name)
+	}
+	return nil
 }
 
 func defaultKubeconfig() string {
