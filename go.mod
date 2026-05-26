@@ -17,6 +17,7 @@ require (
 	k8s.io/api v0.35.0
 	k8s.io/apimachinery v0.35.0
 	k8s.io/client-go v12.0.0+incompatible
+	kubevirt.io/api v1.7.0
 )
 
 require (
@@ -104,7 +105,6 @@ require (
 	k8s.io/kube-openapi v0.32.8 // indirect
 	k8s.io/kubernetes v1.34.1 // indirect
 	k8s.io/utils v0.0.0-20260210185600-b8788abfbbc2 // indirect
-	kubevirt.io/api v1.7.0 // indirect
 	kubevirt.io/containerized-data-importer-api v1.64.0 // indirect
 	kubevirt.io/controller-lifecycle-operator-sdk/api v0.2.4 // indirect
 	sigs.k8s.io/cluster-api v1.9.5 // indirect
