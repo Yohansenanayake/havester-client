@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	harvesterv1 "github.com/harvester/harvester/pkg/apis/harvesterhci.io/v1beta1"
+	harvesterbuilder "github.com/harvester/harvester/pkg/builder"
 	harvesterclientset "github.com/harvester/harvester/pkg/generated/clientset/versioned"
 	cniv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -19,12 +20,10 @@ import (
 )
 
 const (
-	annotationImageID              = "harvesterhci.io/imageId"
-	annotationVolumeClaimTemplates = "harvesterhci.io/volumeClaimTemplates"
-	labelVMCreator                 = "harvesterhci.io/creator"
-	labelVMName                    = "harvesterhci.io/vmName"
-	labelNetworkReady              = "network.harvesterhci.io/ready"
-	labelNetworkType               = "network.harvesterhci.io/type"
+	labelVMCreator    = "harvesterhci.io/creator"
+	labelVMName       = "harvesterhci.io/vmName"
+	labelNetworkReady = "network.harvesterhci.io/ready"
+	labelNetworkType  = "network.harvesterhci.io/type"
 )
 
 type vmCreateOptions struct {
@@ -211,27 +210,19 @@ func resolveImageStorageClassName(image *harvesterv1.VirtualMachineImage) (strin
 }
 
 func buildVirtualMachine(opts vmCreateOptions, resources *vmCreateResources) (*kubevirtv1.VirtualMachine, error) {
-	memory, err := resource.ParseQuantity(opts.memory)
-	if err != nil {
+	if _, err := resource.ParseQuantity(opts.memory); err != nil {
 		return nil, fmt.Errorf("parse --memory %q: %w", opts.memory, err)
 	}
-	diskSize, err := resource.ParseQuantity(opts.diskSize)
-	if err != nil {
+	if _, err := resource.ParseQuantity(opts.diskSize); err != nil {
 		return nil, fmt.Errorf("parse --disk-size %q: %w", opts.diskSize, err)
 	}
 
 	rootDiskName := "rootdisk"
 	rootPVCName := rootDiskPVCName(opts.name)
-	cloudInitDiskName := "cloudinitdisk"
 	rootBootOrder := uint(1)
 	runStrategy := kubevirtv1.RunStrategyHalted
 	if opts.start {
 		runStrategy = kubevirtv1.RunStrategyRerunOnFailure
-	}
-
-	volumeClaimTemplates, err := buildVolumeClaimTemplatesAnnotation(resources, rootPVCName, diskSize)
-	if err != nil {
-		return nil, err
 	}
 
 	labels := map[string]string{
@@ -239,174 +230,43 @@ func buildVirtualMachine(opts vmCreateOptions, resources *vmCreateResources) (*k
 		labelVMName:    opts.name,
 	}
 
-	interfaces := []kubevirtv1.Interface{
-		{
-			Name:  "default",
-			Model: kubevirtv1.VirtIO,
-			InterfaceBindingMethod: kubevirtv1.InterfaceBindingMethod{
-				Masquerade: &kubevirtv1.InterfaceMasquerade{},
-			},
-		},
+	pvcOption := &harvesterbuilder.PersistentVolumeClaimOption{
+		ImageID:          imageID(resources.image),
+		VolumeMode:       corev1.PersistentVolumeBlock,
+		AccessMode:       corev1.ReadWriteMany,
+		StorageClassName: &resources.storageClass.Name,
 	}
-	networks := []kubevirtv1.Network{
-		{
-			Name: "default",
-			NetworkSource: kubevirtv1.NetworkSource{
-				Pod: &kubevirtv1.PodNetwork{},
-			},
-		},
-	}
+
+	vmBuilder := harvesterbuilder.NewVMBuilder("harvester-client").
+		Name(opts.name).
+		Namespace(opts.namespace).
+		Labels(labels).
+		VirtualMachineInstanceTemplateLabels(labels).
+		CPUCores(opts.cpu).
+		Memory(opts.memory).
+		RunStrategy(runStrategy).
+		PVCDisk(rootDiskName, harvesterbuilder.DiskBusVirtio, false, false, rootBootOrder, opts.diskSize, rootPVCName, pvcOption).
+		CloudInitDisk(harvesterbuilder.CloudInitDiskName, harvesterbuilder.DiskBusVirtio, false, 0, harvesterbuilder.CloudInitSource{
+			CloudInitType: harvesterbuilder.CloudInitTypeNoCloud,
+			UserData:      buildCloudInitUserData(opts),
+		}).
+		NetworkInterface("default", string(kubevirtv1.VirtIO), "", harvesterbuilder.NetworkInterfaceTypeMasquerade, "")
+
 	if resources.network != nil {
 		networkName := resources.network.Name
 		networkRef := fmt.Sprintf("%s/%s", resources.network.Namespace, resources.network.Name)
-		interfaces = append(interfaces, kubevirtv1.Interface{
-			Name:  networkName,
-			Model: kubevirtv1.VirtIO,
-			InterfaceBindingMethod: kubevirtv1.InterfaceBindingMethod{
-				Bridge: &kubevirtv1.InterfaceBridge{},
-			},
-		})
-		networks = append(networks, kubevirtv1.Network{
-			Name: networkName,
-			NetworkSource: kubevirtv1.NetworkSource{
-				Multus: &kubevirtv1.MultusNetwork{
-					NetworkName: networkRef,
-				},
-			},
-		})
+		vmBuilder.NetworkInterface(networkName, string(kubevirtv1.VirtIO), "", harvesterbuilder.NetworkInterfaceTypeBridge, networkRef)
 	}
 
-	return &kubevirtv1.VirtualMachine{
-		TypeMeta: metav1.TypeMeta{
-			APIVersion: kubevirtv1.SchemeGroupVersion.String(),
-			Kind:       "VirtualMachine",
-		},
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      opts.name,
-			Namespace: opts.namespace,
-			Labels:    labels,
-			Annotations: map[string]string{
-				annotationVolumeClaimTemplates: volumeClaimTemplates,
-			},
-		},
-		Spec: kubevirtv1.VirtualMachineSpec{
-			RunStrategy: &runStrategy,
-			Template: &kubevirtv1.VirtualMachineInstanceTemplateSpec{
-				ObjectMeta: metav1.ObjectMeta{
-					Labels: labels,
-				},
-				Spec: kubevirtv1.VirtualMachineInstanceSpec{
-					Domain: kubevirtv1.DomainSpec{
-						CPU: &kubevirtv1.CPU{
-							Cores:   uint32(opts.cpu),
-							Sockets: 1,
-							Threads: 1,
-						},
-						Resources: kubevirtv1.ResourceRequirements{
-							Limits: corev1.ResourceList{
-								corev1.ResourceCPU:    *resource.NewQuantity(int64(opts.cpu), resource.DecimalSI),
-								corev1.ResourceMemory: memory,
-							},
-						},
-						Devices: kubevirtv1.Devices{
-							Disks: []kubevirtv1.Disk{
-								{
-									Name: rootDiskName,
-									DiskDevice: kubevirtv1.DiskDevice{
-										Disk: &kubevirtv1.DiskTarget{
-											Bus: kubevirtv1.DiskBusVirtio,
-										},
-									},
-									BootOrder: &rootBootOrder,
-								},
-								{
-									Name: cloudInitDiskName,
-									DiskDevice: kubevirtv1.DiskDevice{
-										Disk: &kubevirtv1.DiskTarget{
-											Bus: kubevirtv1.DiskBusVirtio,
-										},
-									},
-								},
-							},
-							Interfaces: interfaces,
-						},
-					},
-					Networks: networks,
-					Volumes: []kubevirtv1.Volume{
-						{
-							Name: rootDiskName,
-							VolumeSource: kubevirtv1.VolumeSource{
-								PersistentVolumeClaim: &kubevirtv1.PersistentVolumeClaimVolumeSource{
-									PersistentVolumeClaimVolumeSource: corev1.PersistentVolumeClaimVolumeSource{
-										ClaimName: rootPVCName,
-									},
-								},
-							},
-						},
-						{
-							Name: cloudInitDiskName,
-							VolumeSource: kubevirtv1.VolumeSource{
-								CloudInitNoCloud: &kubevirtv1.CloudInitNoCloudSource{
-									UserData: buildCloudInitUserData(opts),
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-	}, nil
-}
-
-func buildVolumeClaimTemplatesAnnotation(resources *vmCreateResources, pvcName string, diskSize resource.Quantity) (string, error) {
-	volumeMode := corev1.PersistentVolumeBlock
-	pvc := corev1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: pvcName,
-			Annotations: map[string]string{
-				annotationImageID: imageID(resources.image),
-			},
-		},
-		Spec: corev1.PersistentVolumeClaimSpec{
-			AccessModes: []corev1.PersistentVolumeAccessMode{
-				corev1.ReadWriteMany,
-			},
-			Resources: corev1.VolumeResourceRequirements{
-				Requests: corev1.ResourceList{
-					corev1.ResourceStorage: diskSize,
-				},
-			},
-			StorageClassName: &resources.storageClass.Name,
-			VolumeMode:       &volumeMode,
-		},
-	}
-
-	data, err := marshalVolumeClaimTemplates([]volumeClaimTemplateEntry{
-		{PersistentVolumeClaim: pvc},
-	})
+	vm, err := vmBuilder.VM()
 	if err != nil {
-		return "", fmt.Errorf("marshal %s annotation: %w", annotationVolumeClaimTemplates, err)
+		return nil, fmt.Errorf("build VM with Harvester builder helpers: %w", err)
 	}
-
-	return data, nil
-}
-
-type volumeClaimTemplateEntry struct {
-	corev1.PersistentVolumeClaim `json:",inline"`
-	TargetVolume                 string `json:"targetVolume,omitempty"`
-}
-
-func marshalVolumeClaimTemplates(entries []volumeClaimTemplateEntry) (string, error) {
-	if len(entries) == 0 {
-		return "", nil
+	vm.TypeMeta = metav1.TypeMeta{
+		APIVersion: kubevirtv1.SchemeGroupVersion.String(),
+		Kind:       "VirtualMachine",
 	}
-
-	data, err := json.Marshal(entries)
-	if err != nil {
-		return "", err
-	}
-
-	return string(data), nil
+	return vm, nil
 }
 
 func buildCloudInitUserData(opts vmCreateOptions) string {
