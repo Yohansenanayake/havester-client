@@ -226,6 +226,144 @@ VirtualMachineImage + volumeClaimTemplates annotation
   -> KubeVirt attaches PVC as VM root disk
 ```
 
+## Root Disk vs Blank Data Disk
+
+The root disk and a blank data disk use the same broad Harvester mechanism, but
+they are not the same kind of PVC template.
+
+The root disk is image-backed:
+
+```text
+VirtualMachineImage
+  -> PVC template with harvesterhci.io/imageId
+  -> Harvester creates a PVC initialized from the image
+  -> KubeVirt attaches it as the boot disk
+```
+
+A blank data disk is not image-backed:
+
+```text
+blank disk size + data StorageClass
+  -> PVC template without harvesterhci.io/imageId
+  -> Harvester creates an empty PVC
+  -> KubeVirt attaches it as an extra disk
+```
+
+In YAML, the difference is visible inside the
+`harvesterhci.io/volumeClaimTemplates` annotation.
+
+Root disk template:
+
+```json
+{
+  "metadata": {
+    "name": "demo-vm-rootdisk",
+    "annotations": {
+      "harvesterhci.io/imageId": "default/ubuntu-2404-server"
+    }
+  },
+  "spec": {
+    "accessModes": ["ReadWriteMany"],
+    "resources": {
+      "requests": {
+        "storage": "20Gi"
+      }
+    },
+    "volumeMode": "Block",
+    "storageClassName": "longhorn-ubuntu-2404-server"
+  }
+}
+```
+
+Blank data disk template:
+
+```json
+{
+  "metadata": {
+    "name": "demo-vm-datadisk"
+  },
+  "spec": {
+    "accessModes": ["ReadWriteMany"],
+    "resources": {
+      "requests": {
+        "storage": "20Gi"
+      }
+    },
+    "volumeMode": "Block",
+    "storageClassName": "harvester-longhorn"
+  }
+}
+```
+
+The data disk must also appear in the KubeVirt VM spec as both a disk and a
+volume:
+
+```yaml
+spec:
+  template:
+    spec:
+      domain:
+        devices:
+          disks:
+            - name: datadisk
+              bootOrder: 2
+              disk:
+                bus: virtio
+      volumes:
+        - name: datadisk
+          persistentVolumeClaim:
+            claimName: demo-vm-datadisk
+```
+
+The important relationship is:
+
+```text
+disk.name == volume.name
+volume.persistentVolumeClaim.claimName == PVC template metadata.name
+```
+
+Harvester's UI-created VM follows exactly this shape. In the manual UI YAML we
+debugged, the UI created:
+
+```text
+disk-os   -> manual-vm-disk-os-xxxxx    -> image-backed PVC template
+disk-data -> manual-vm-disk-data-yyyyy  -> blank PVC template
+```
+
+Our CLI now mirrors that same model:
+
+```text
+rootdisk -> <vm-name>-rootdisk  -> image-backed PVC template
+datadisk -> <vm-name>-datadisk  -> blank PVC template
+```
+
+## Debugging Lesson: Why The Data Disk Was Missing
+
+The issue we hit was not a storage backend failure. The VM YAML created by the
+CLI only had the root disk pieces:
+
+- one disk in `spec.template.spec.domain.devices.disks`
+- one volume in `spec.template.spec.volumes`
+- one entry in `harvesterhci.io/volumeClaimTemplates`
+
+That means Harvester had no second PVC template to create and no second volume
+to show under the VM in the UI.
+
+The fix was to make the VM object include all three data-disk pieces:
+
+- add a `datadisk` disk device
+- add a `datadisk` volume pointing to `<vm-name>-datadisk`
+- add a second blank PVC template in `harvesterhci.io/volumeClaimTemplates`
+
+We also learned an important distinction about CDI `DataVolume`.
+
+CDI `DataVolume` is involved when CDI is used to populate a PVC, especially for
+CDI-backed VM images. But the Harvester UI-created blank data disk did not use a
+KubeVirt `dataVolumeTemplate`. It used a normal PVC template in Harvester's
+`volumeClaimTemplates` annotation. For matching Harvester UI behavior, a blank
+data disk should therefore be modeled as a PVC-backed VM disk, not as a CDI
+`DataVolume`.
+
 ## What Storage A Simple VM Needs
 
 For the first CLI-created VM, we need:
@@ -369,6 +507,8 @@ When we implement `vm create`, the storage flow should be:
 --image ubuntu
 --image-namespace default
 --disk-size 10Gi
+--data-disk-size 20Gi        # optional
+--data-storage-class harvester-longhorn # optional
 ```
 
 2. CLI fetches the image:
@@ -409,6 +549,30 @@ client.KubevirtV1().
 - `metadata.annotations["harvesterhci.io/volumeClaimTemplates"]`
 - PVC template annotation containing `harvesterhci.io/imageId`
 
+For the root disk, the PVC template contains `harvesterhci.io/imageId` because
+the disk is created from a `VirtualMachineImage`.
+
+For a blank data disk, the PVC template does not contain `imageId`. It is just a
+normal blank PVC request using the data disk StorageClass.
+
+Example shape for a VM with both disks:
+
+```text
+spec.template.spec.domain.devices.disks:
+  - rootdisk
+  - datadisk
+  - cloudinitdisk
+
+spec.template.spec.volumes:
+  - rootdisk -> PVC <vm-name>-rootdisk
+  - datadisk -> PVC <vm-name>-datadisk
+  - cloudinitdisk -> cloud-init source
+
+metadata.annotations["harvesterhci.io/volumeClaimTemplates"]:
+  - <vm-name>-rootdisk with harvesterhci.io/imageId
+  - <vm-name>-datadisk without harvesterhci.io/imageId
+```
+
 ## What To Watch After Creating A VM
 
 After creating the VM, inspect:
@@ -417,6 +581,7 @@ After creating the VM, inspect:
 kubectl get vm -n default
 kubectl get pvc -n default
 kubectl describe pvc demo-vm-rootdisk -n default
+kubectl describe pvc demo-vm-datadisk -n default
 kubectl get dv -n default   # useful for CDI-backed images
 ```
 
@@ -424,6 +589,7 @@ In our CLI, useful follow-up commands would list:
 
 - VM `PrintableStatus`
 - root PVC name and phase
+- data PVC name and phase
 - DataVolume phase when CDI is used
 - image backend and storage class
 
@@ -433,8 +599,14 @@ In our CLI, useful follow-up commands would list:
   PVC.
 - Creating a VM volume that references a PVC name but forgetting to create the
   PVC or provide Harvester's `volumeClaimTemplates` annotation.
+- Adding a PVC template but forgetting the matching VM disk and volume entries.
+- Adding a VM disk and volume but forgetting the matching PVC template.
+- Expecting a blank Harvester UI-style data disk to show up as a CDI
+  `DataVolume`. It usually shows up as a PVC.
 - Choosing a disk size smaller than the image virtual size.
 - Using the wrong StorageClass for the image backend.
+- Reusing the image-backed StorageClass for a blank data disk when the cluster's
+  normal VM volume StorageClass, such as `harvester-longhorn`, is intended.
 - Using `Filesystem` vs `Block` incorrectly for the storage provider.
 - Forgetting that changing a StorageClass later does not rewrite existing
   volumes.
