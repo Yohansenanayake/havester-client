@@ -10,6 +10,7 @@ import (
 
 	harvesterv1 "github.com/harvester/harvester/pkg/apis/harvesterhci.io/v1beta1"
 	harvesterclientset "github.com/harvester/harvester/pkg/generated/clientset/versioned"
+	cniv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -22,6 +23,8 @@ const (
 	annotationVolumeClaimTemplates = "harvesterhci.io/volumeClaimTemplates"
 	labelVMCreator                 = "harvesterhci.io/creator"
 	labelVMName                    = "harvesterhci.io/vmName"
+	labelNetworkReady              = "network.harvesterhci.io/ready"
+	labelNetworkType               = "network.harvesterhci.io/type"
 )
 
 type vmCreateOptions struct {
@@ -32,6 +35,9 @@ type vmCreateOptions struct {
 	cpu              int
 	memory           string
 	diskSize         string
+	network          string
+	networkNamespace string
+	networkName      string
 	username         string
 	password         string
 	sshPublicKeyFile string
@@ -43,6 +49,7 @@ type vmCreateOptions struct {
 type vmCreateResources struct {
 	image        *harvesterv1.VirtualMachineImage
 	storageClass *storagev1.StorageClass
+	network      *cniv1.NetworkAttachmentDefinition
 }
 
 func (o *vmCreateOptions) validate() error {
@@ -52,6 +59,7 @@ func (o *vmCreateOptions) validate() error {
 	o.imageNamespace = strings.TrimSpace(o.imageNamespace)
 	o.memory = strings.TrimSpace(o.memory)
 	o.diskSize = strings.TrimSpace(o.diskSize)
+	o.network = strings.TrimSpace(o.network)
 	o.username = strings.TrimSpace(o.username)
 	o.sshPublicKeyFile = strings.TrimSpace(o.sshPublicKeyFile)
 
@@ -66,6 +74,9 @@ func (o *vmCreateOptions) validate() error {
 	}
 	if o.imageNamespace == "" {
 		o.imageNamespace = o.namespace
+	}
+	if err := o.parseNetworkReference(); err != nil {
+		return err
 	}
 	if o.username == "" {
 		return fmt.Errorf("--username cannot be empty")
@@ -96,6 +107,30 @@ func (o *vmCreateOptions) validate() error {
 	return nil
 }
 
+func (o *vmCreateOptions) parseNetworkReference() error {
+	if o.network == "" {
+		return nil
+	}
+
+	parts := strings.Split(o.network, "/")
+	switch len(parts) {
+	case 1:
+		o.networkNamespace = o.namespace
+		o.networkName = strings.TrimSpace(parts[0])
+	case 2:
+		o.networkNamespace = strings.TrimSpace(parts[0])
+		o.networkName = strings.TrimSpace(parts[1])
+	default:
+		return fmt.Errorf("--network must be <name> or <namespace>/<name>")
+	}
+
+	if o.networkNamespace == "" || o.networkName == "" {
+		return fmt.Errorf("--network must include a non-empty namespace and name")
+	}
+
+	return nil
+}
+
 func discoverVMCreateResources(ctx context.Context, client *harvesterclientset.Clientset, opts vmCreateOptions) (*vmCreateResources, error) {
 	image, err := client.HarvesterhciV1beta1().
 		VirtualMachineImages(opts.imageNamespace).
@@ -120,10 +155,35 @@ func discoverVMCreateResources(ctx context.Context, client *harvesterclientset.C
 		return nil, fmt.Errorf("get StorageClass %q for VM image %s/%s: %w", storageClassName, image.Namespace, image.Name, err)
 	}
 
+	network, err := discoverVMNetwork(ctx, client, opts)
+	if err != nil {
+		return nil, err
+	}
+
 	return &vmCreateResources{
 		image:        image,
 		storageClass: storageClass,
+		network:      network,
 	}, nil
+}
+
+func discoverVMNetwork(ctx context.Context, client *harvesterclientset.Clientset, opts vmCreateOptions) (*cniv1.NetworkAttachmentDefinition, error) {
+	if opts.network == "" {
+		return nil, nil
+	}
+
+	network, err := client.K8sCniCncfIoV1().
+		NetworkAttachmentDefinitions(opts.networkNamespace).
+		Get(ctx, opts.networkName, metav1.GetOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("get VM network %s/%s: %w", opts.networkNamespace, opts.networkName, err)
+	}
+
+	if network.Labels[labelNetworkReady] != "true" {
+		return nil, fmt.Errorf("VM network %s/%s is not ready", network.Namespace, network.Name)
+	}
+
+	return network, nil
 }
 
 func isVMImageImported(image *harvesterv1.VirtualMachineImage) bool {
@@ -179,6 +239,43 @@ func buildVirtualMachine(opts vmCreateOptions, resources *vmCreateResources) (*k
 		labelVMName:    opts.name,
 	}
 
+	interfaces := []kubevirtv1.Interface{
+		{
+			Name:  "default",
+			Model: kubevirtv1.VirtIO,
+			InterfaceBindingMethod: kubevirtv1.InterfaceBindingMethod{
+				Masquerade: &kubevirtv1.InterfaceMasquerade{},
+			},
+		},
+	}
+	networks := []kubevirtv1.Network{
+		{
+			Name: "default",
+			NetworkSource: kubevirtv1.NetworkSource{
+				Pod: &kubevirtv1.PodNetwork{},
+			},
+		},
+	}
+	if resources.network != nil {
+		networkName := resources.network.Name
+		networkRef := fmt.Sprintf("%s/%s", resources.network.Namespace, resources.network.Name)
+		interfaces = append(interfaces, kubevirtv1.Interface{
+			Name:  networkName,
+			Model: kubevirtv1.VirtIO,
+			InterfaceBindingMethod: kubevirtv1.InterfaceBindingMethod{
+				Bridge: &kubevirtv1.InterfaceBridge{},
+			},
+		})
+		networks = append(networks, kubevirtv1.Network{
+			Name: networkName,
+			NetworkSource: kubevirtv1.NetworkSource{
+				Multus: &kubevirtv1.MultusNetwork{
+					NetworkName: networkRef,
+				},
+			},
+		})
+	}
+
 	return &kubevirtv1.VirtualMachine{
 		TypeMeta: metav1.TypeMeta{
 			APIVersion: kubevirtv1.SchemeGroupVersion.String(),
@@ -231,25 +328,10 @@ func buildVirtualMachine(opts vmCreateOptions, resources *vmCreateResources) (*k
 									},
 								},
 							},
-							Interfaces: []kubevirtv1.Interface{
-								{
-									Name:  "default",
-									Model: kubevirtv1.VirtIO,
-									InterfaceBindingMethod: kubevirtv1.InterfaceBindingMethod{
-										Masquerade: &kubevirtv1.InterfaceMasquerade{},
-									},
-								},
-							},
+							Interfaces: interfaces,
 						},
 					},
-					Networks: []kubevirtv1.Network{
-						{
-							Name: "default",
-							NetworkSource: kubevirtv1.NetworkSource{
-								Pod: &kubevirtv1.PodNetwork{},
-							},
-						},
-					},
+					Networks: networks,
 					Volumes: []kubevirtv1.Volume{
 						{
 							Name: rootDiskName,

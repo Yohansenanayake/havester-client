@@ -122,6 +122,7 @@ func handleVMCreate(args []string, kubeconfig string) error {
 	flags.IntVar(&opts.cpu, "cpu", 1, "number of CPU cores")
 	flags.StringVar(&opts.memory, "memory", "1Gi", "VM memory limit")
 	flags.StringVar(&opts.diskSize, "disk-size", "10Gi", "root disk size")
+	flags.StringVar(&opts.network, "network", "", "optional Harvester VM network / NetworkAttachmentDefinition as <name> or <namespace>/<name>")
 	flags.StringVar(&opts.username, "username", "ubuntu", "guest OS username to configure through cloud-init")
 	flags.StringVar(&opts.password, "password", "", "guest OS password; when set, cloud-init enables SSH password login")
 	flags.StringVar(&opts.sshPublicKeyFile, "ssh-public-key-file", "", "path to an SSH public key for cloud-init")
@@ -164,6 +165,10 @@ func handleVMCreate(args []string, kubeconfig string) error {
 	fmt.Fprintf(infoOutput, "VM image: %s/%s\n", resources.image.Namespace, resources.image.Name)
 	fmt.Fprintf(infoOutput, "Image backend: %s\n", resources.image.Spec.Backend)
 	fmt.Fprintf(infoOutput, "Resolved StorageClass: %s\n", resources.storageClass.Name)
+	if resources.network != nil {
+		fmt.Fprintf(infoOutput, "VM network: %s/%s\n", resources.network.Namespace, resources.network.Name)
+		fmt.Fprintf(infoOutput, "VM network type: %s\n", resources.network.Labels[labelNetworkType])
+	}
 
 	vm, err := buildVirtualMachine(opts, resources)
 	if err != nil {
@@ -173,6 +178,9 @@ func handleVMCreate(args []string, kubeconfig string) error {
 	fmt.Fprintf(infoOutput, "Built VM object: %s/%s\n", vm.Namespace, vm.Name)
 	fmt.Fprintf(infoOutput, "Run strategy: %s\n", *vm.Spec.RunStrategy)
 	fmt.Fprintf(infoOutput, "Root disk PVC: %s\n", rootDiskPVCName(opts.name))
+	if resources.network != nil {
+		fmt.Fprintf(infoOutput, "Attached VM network: %s/%s\n", resources.network.Namespace, resources.network.Name)
+	}
 
 	if opts.dryRun {
 		return printVirtualMachineJSON(vm)

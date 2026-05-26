@@ -216,8 +216,9 @@ bridge such as `mgmt-br`.
 
 ## What A VM Using A Harvester VM Network Looks Like
 
-If our CLI later supports a `--network vlan100` flag, the VM would use a Multus
-network instead of only the pod network.
+Our CLI now supports a `--network vlan100` or `--network default/vlan100` flag.
+When that flag is set, the VM uses a Multus network in addition to the default
+pod network.
 
 Simplified YAML:
 
@@ -264,6 +265,106 @@ That means:
 ```text
 NetworkAttachmentDefinition named vlan100 in namespace default
 ```
+
+## Why The Harvester VM Network Uses Bridge Binding
+
+For the default pod network, our VM uses `masquerade`:
+
+```yaml
+networks:
+  - name: default
+    pod: {}
+interfaces:
+  - name: default
+    masquerade: {}
+```
+
+That gives the guest VM NAT-style connectivity through the KubeVirt launcher
+pod. It is convenient, but it does not put the VM directly onto your VLAN or
+external L2 network.
+
+For a Harvester VM network, the network source is different:
+
+```yaml
+networks:
+  - name: vm-network
+    multus:
+      networkName: default/vm-network
+```
+
+This says:
+
+```text
+Attach this VM to the NetworkAttachmentDefinition named default/vm-network.
+```
+
+Your `NetworkAttachmentDefinition` uses the CNI bridge plugin:
+
+```json
+{
+  "type": "bridge",
+  "bridge": "cn-vm-br",
+  "vlan": 400,
+  "ipam": {}
+}
+```
+
+So the matching KubeVirt interface uses `bridge` binding:
+
+```yaml
+interfaces:
+  - name: vm-network
+    model: virtio
+    bridge: {}
+```
+
+Conceptually:
+
+```text
+Guest VM eth1
+  |
+  | KubeVirt bridge interface binding
+  v
+Multus network attachment
+  |
+  | NetworkAttachmentDefinition default/vm-network
+  v
+CNI bridge plugin
+  |
+  | Linux bridge cn-vm-br, VLAN 400
+  v
+Harvester ClusterNetwork cn-vm
+  |
+  v
+Physical / L2 network
+```
+
+The key idea:
+
+```text
+Multus chooses which attachable network to use.
+Bridge binding chooses how the guest NIC is connected to that network.
+```
+
+For Harvester L2 VLAN networks, `bridge` binding is the natural fit because the
+goal is to expose the VM NIC onto that L2 network. The guest sees a normal NIC,
+and the network path goes through the NAD's bridge/VLAN configuration.
+
+This is why our VM has two different interface modes:
+
+```text
+default pod network
+  -> masquerade
+  -> simple NAT connectivity through Kubernetes
+
+Harvester VM network
+  -> bridge
+  -> direct attachment to the Multus/NAD-backed L2 network
+```
+
+One practical consequence: because your NAD has `"ipam": {}`, the bridge
+attachment provides L2 connectivity, but the guest OS still needs an IP address.
+That can come from DHCP on VLAN 400, or from static network config inside the VM.
 
 ## Current Code Path vs Harvester Network Path
 
@@ -339,20 +440,20 @@ For overlay networks, the CNI config can use:
 }
 ```
 
-## What We Need To Add Later
+## What The CLI Implements
 
-To let our CLI create a VM on a Harvester VM network, we would add a flag like:
+To let our CLI create a VM on a Harvester VM network, use a flag like:
 
 ```text
 --network default/vlan100
 ```
 
-Then the CLI should:
+The CLI does this:
 
 1. Parse the network reference.
 2. Fetch the `NetworkAttachmentDefinition` through the generated clientset.
 3. Validate that it exists.
-4. Optionally check labels like `network.harvesterhci.io/ready=true`.
+4. Check `network.harvesterhci.io/ready=true`.
 5. Add a KubeVirt `Multus` network entry.
 6. Add a matching KubeVirt interface, usually with `bridge` binding.
 
@@ -427,4 +528,3 @@ The next learning step is to attach a Harvester VM network:
 ```text
 NetworkAttachmentDefinition + Multus + bridge interface
 ```
-
