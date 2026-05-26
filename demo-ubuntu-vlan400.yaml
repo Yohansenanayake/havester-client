@@ -1,0 +1,240 @@
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  annotations:
+    harvesterhci.io/mac-address: '{"default":"36:b9:6e:fc:fd:57","vm-network":"fa:4e:42:73:f2:83"}'
+    harvesterhci.io/vmRunStrategy: RerunOnFailure
+    harvesterhci.io/volumeClaimTemplates: >-
+      [{"metadata":{"name":"demo-ubuntu-vlan400-rootdisk","creationTimestamp":null,"annotations":{"harvesterhci.io/imageId":"default/ubuntu-2404-server"}},"spec":{"accessModes":["ReadWriteMany"],"resources":{"requests":{"storage":"20Gi"}},"storageClassName":"longhorn-ubuntu-2404-server","volumeMode":"Block"},"status":{}}]
+    kubevirt.io/latest-observed-api-version: v1
+    kubevirt.io/storage-observed-api-version: v1
+  creationTimestamp: '2026-05-26T10:22:00Z'
+  finalizers:
+    - kubevirt.io/virtualMachineControllerFinalize
+    - wrangler.cattle.io/VMController.CleanupPVCAndSnapshot
+  generation: 1
+  labels:
+    harvesterhci.io/creator: harvester-client
+    harvesterhci.io/vmName: demo-ubuntu-vlan400
+  managedFields:
+    - apiVersion: kubevirt.io/v1
+      fieldsType: FieldsV1
+      fieldsV1:
+        f:metadata:
+          f:annotations:
+            .: {}
+            f:harvesterhci.io/volumeClaimTemplates: {}
+          f:labels:
+            .: {}
+            f:harvesterhci.io/creator: {}
+            f:harvesterhci.io/vmName: {}
+        f:spec:
+          .: {}
+          f:runStrategy: {}
+          f:template:
+            .: {}
+            f:metadata:
+              .: {}
+              f:annotations:
+                .: {}
+                f:harvesterhci.io/sshNames: {}
+                f:harvesterhci.io/waitForLeaseInterfaceNames: {}
+              f:creationTimestamp: {}
+              f:labels:
+                .: {}
+                f:harvesterhci.io/creator: {}
+                f:harvesterhci.io/vmName: {}
+            f:spec:
+              .: {}
+              f:affinity: {}
+              f:domain:
+                .: {}
+                f:cpu:
+                  .: {}
+                  f:cores: {}
+                  f:sockets: {}
+                  f:threads: {}
+                f:devices:
+                  .: {}
+                  f:disks: {}
+                  f:interfaces: {}
+                f:resources:
+                  .: {}
+                  f:limits:
+                    .: {}
+                    f:cpu: {}
+                    f:memory: {}
+              f:networks: {}
+              f:volumes: {}
+      manager: havester-client
+      operation: Update
+      time: '2026-05-26T10:22:00Z'
+    - apiVersion: kubevirt.io/v1
+      fieldsType: FieldsV1
+      fieldsV1:
+        f:metadata:
+          f:annotations:
+            f:kubevirt.io/latest-observed-api-version: {}
+            f:kubevirt.io/storage-observed-api-version: {}
+          f:finalizers:
+            .: {}
+            v:"kubevirt.io/virtualMachineControllerFinalize": {}
+      manager: virt-controller
+      operation: Update
+      time: '2026-05-26T10:22:01Z'
+    - apiVersion: kubevirt.io/v1
+      fieldsType: FieldsV1
+      fieldsV1:
+        f:metadata:
+          f:annotations:
+            f:harvesterhci.io/mac-address: {}
+            f:harvesterhci.io/vmRunStrategy: {}
+          f:finalizers:
+            v:"wrangler.cattle.io/VMController.CleanupPVCAndSnapshot": {}
+      manager: harvester
+      operation: Update
+      time: '2026-05-26T10:22:33Z'
+    - apiVersion: kubevirt.io/v1
+      fieldsType: FieldsV1
+      fieldsV1:
+        f:status:
+          .: {}
+          f:conditions: {}
+          f:created: {}
+          f:desiredGeneration: {}
+          f:observedGeneration: {}
+          f:printableStatus: {}
+          f:ready: {}
+          f:runStrategy: {}
+          f:volumeSnapshotStatuses: {}
+      manager: virt-controller
+      operation: Update
+      subresource: status
+      time: '2026-05-26T10:25:16Z'
+  name: demo-ubuntu-vlan400
+  namespace: default
+  resourceVersion: '16955818'
+  uid: aa679249-94a4-4c90-b918-2eed0e56ec4c
+spec:
+  runStrategy: RerunOnFailure
+  template:
+    metadata:
+      annotations:
+        harvesterhci.io/sshNames: '[]'
+        harvesterhci.io/waitForLeaseInterfaceNames: '[]'
+      creationTimestamp: null
+      labels:
+        harvesterhci.io/creator: harvester-client
+        harvesterhci.io/vmName: demo-ubuntu-vlan400
+    spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: network.harvesterhci.io/cn-vm
+                    operator: In
+                    values:
+                      - 'true'
+      architecture: amd64
+      domain:
+        cpu:
+          cores: 1
+          maxSockets: 1
+          sockets: 1
+          threads: 1
+        devices:
+          disks:
+            - bootOrder: 1
+              disk:
+                bus: virtio
+              name: rootdisk
+            - disk:
+                bus: virtio
+              name: cloudinitdisk
+          interfaces:
+            - macAddress: 36:b9:6e:fc:fd:57
+              masquerade: {}
+              model: virtio
+              name: default
+            - bridge: {}
+              macAddress: fa:4e:42:73:f2:83
+              model: virtio
+              name: vm-network
+        firmware:
+          serial: b38e8623-d4cd-4107-a064-ec27147cd9f3
+          uuid: a235fa68-c1ca-48d8-83e2-c7cd75887306
+        machine:
+          type: q35
+        memory:
+          guest: 1Gi
+        resources:
+          limits:
+            cpu: '1'
+            memory: 1Gi
+          requests:
+            cpu: 62m
+            memory: 682Mi
+      networks:
+        - name: default
+          pod: {}
+        - multus:
+            networkName: default/vm-network
+          name: vm-network
+      terminationGracePeriodSeconds: 120
+      volumes:
+        - name: rootdisk
+          persistentVolumeClaim:
+            claimName: demo-ubuntu-vlan400-rootdisk
+        - cloudInitNoCloud:
+            userData: |
+              #cloud-config
+              package_update: true
+              packages:
+                - qemu-guest-agent
+              runcmd:
+                - [ systemctl, enable, --now, qemu-guest-agent ]
+              users:
+                - name: "ubuntu"
+                  groups: sudo
+                  shell: /bin/bash
+                  sudo: ALL=(ALL) NOPASSWD:ALL
+                  lock_passwd: false
+              ssh_pwauth: true
+              chpasswd:
+                expire: false
+                users:
+                  - name: "ubuntu"
+                    password: "wso2123"
+                    type: text
+          name: cloudinitdisk
+status:
+  conditions:
+    - lastProbeTime: null
+      lastTransitionTime: '2026-05-26T10:22:30Z'
+      status: 'True'
+      type: Ready
+    - lastProbeTime: null
+      lastTransitionTime: null
+      status: 'True'
+      type: LiveMigratable
+    - lastProbeTime: null
+      lastTransitionTime: null
+      status: 'True'
+      type: StorageLiveMigratable
+    - lastProbeTime: '2026-05-26T10:25:16Z'
+      lastTransitionTime: null
+      status: 'True'
+      type: AgentConnected
+  created: true
+  desiredGeneration: 1
+  observedGeneration: 1
+  printableStatus: Running
+  ready: true
+  runStrategy: RerunOnFailure
+  volumeSnapshotStatuses:
+    - enabled: true
+      name: rootdisk
+    - enabled: false
+      name: cloudinitdisk
+      reason: Snapshot is not supported for this volumeSource type [cloudinitdisk]

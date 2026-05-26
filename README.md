@@ -118,6 +118,49 @@ Use `--start` to create the VM with run strategy `RerunOnFailure`.
   --start
 ```
 
+## Create A VM With A Blank Data Disk
+
+Use `--data-disk-size` to add a second blank PVC-backed disk to the VM. This
+matches the Harvester UI shape: the VM gets a second disk, a second volume, and
+a second entry in `harvesterhci.io/volumeClaimTemplates`. The root disk uses the
+StorageClass resolved from the `VirtualMachineImage`; the data disk uses
+`--data-storage-class`, or the cluster default StorageClass when that flag is
+omitted.
+
+```bash
+./havester-client vm create \
+  --name demo-ubuntu-data \
+  --namespace default \
+  --image ubuntu-2404-server \
+  --image-namespace default \
+  --cpu 1 \
+  --memory 1Gi \
+  --disk-size 20Gi \
+  --data-disk-size 50Gi \
+  --start
+```
+
+This creates:
+
+```text
+rootdisk -> <vm-name>-rootdisk, created from the VM image
+datadisk -> <vm-name>-datadisk, blank PVC-backed data disk
+```
+
+If your cluster does not have a default StorageClass, pass one explicitly:
+
+```bash
+./havester-client vm create \
+  --name demo-ubuntu-data \
+  --namespace default \
+  --image ubuntu-2404-server \
+  --image-namespace default \
+  --disk-size 20Gi \
+  --data-disk-size 50Gi \
+  --data-storage-class longhorn \
+  --start
+```
+
 ## Create A VM With SSH Key Login
 
 ```bash
@@ -226,6 +269,8 @@ The VM create command builds:
 - A KubeVirt `VirtualMachine`.
 - One root disk named `rootdisk`.
 - A root PVC reference named `<vm-name>-rootdisk`.
+- Optionally, one blank PVC-backed data disk named `datadisk`.
+- The optional data disk PVC is named `<vm-name>-datadisk`.
 - A Harvester `harvesterhci.io/volumeClaimTemplates` annotation.
 - A Harvester `harvesterhci.io/imageId` annotation inside the PVC template.
 - A cloud-init disk named `cloudinitdisk`.
@@ -245,4 +290,3 @@ qemu-guest-agent
 - [ANNOTATION-WIKI.md](ANNOTATION-WIKI.md)
 - [NETWORK-WIKI.md](NETWORK-WIKI.md)
 - [VERSION_MISMATCHES.md](VERSION_MISMATCHES.md)
-

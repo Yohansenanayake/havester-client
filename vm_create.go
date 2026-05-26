@@ -20,35 +20,40 @@ import (
 )
 
 const (
-	labelVMCreator    = "harvesterhci.io/creator"
-	labelVMName       = "harvesterhci.io/vmName"
-	labelNetworkReady = "network.harvesterhci.io/ready"
-	labelNetworkType  = "network.harvesterhci.io/type"
+	labelVMCreator                 = "harvesterhci.io/creator"
+	labelVMName                    = "harvesterhci.io/vmName"
+	labelNetworkReady              = "network.harvesterhci.io/ready"
+	labelNetworkType               = "network.harvesterhci.io/type"
+	annotationDefaultStorageClass  = "storageclass.kubernetes.io/is-default-class"
+	annotationDefaultStorageClassB = "storageclass.beta.kubernetes.io/is-default-class"
 )
 
 type vmCreateOptions struct {
-	name             string
-	namespace        string
-	image            string
-	imageNamespace   string
-	cpu              int
-	memory           string
-	diskSize         string
-	network          string
-	networkNamespace string
-	networkName      string
-	username         string
-	password         string
-	sshPublicKeyFile string
-	start            bool
-	dryRun           bool
-	sshPublicKey     string
+	name                 string
+	namespace            string
+	image                string
+	imageNamespace       string
+	cpu                  int
+	memory               string
+	diskSize             string
+	dataDiskSize         string
+	dataStorageClassName string
+	network              string
+	networkNamespace     string
+	networkName          string
+	username             string
+	password             string
+	sshPublicKeyFile     string
+	start                bool
+	dryRun               bool
+	sshPublicKey         string
 }
 
 type vmCreateResources struct {
-	image        *harvesterv1.VirtualMachineImage
-	storageClass *storagev1.StorageClass
-	network      *cniv1.NetworkAttachmentDefinition
+	image            *harvesterv1.VirtualMachineImage
+	storageClass     *storagev1.StorageClass
+	dataStorageClass *storagev1.StorageClass
+	network          *cniv1.NetworkAttachmentDefinition
 }
 
 func (o *vmCreateOptions) validate() error {
@@ -58,6 +63,8 @@ func (o *vmCreateOptions) validate() error {
 	o.imageNamespace = strings.TrimSpace(o.imageNamespace)
 	o.memory = strings.TrimSpace(o.memory)
 	o.diskSize = strings.TrimSpace(o.diskSize)
+	o.dataDiskSize = strings.TrimSpace(o.dataDiskSize)
+	o.dataStorageClassName = strings.TrimSpace(o.dataStorageClassName)
 	o.network = strings.TrimSpace(o.network)
 	o.username = strings.TrimSpace(o.username)
 	o.sshPublicKeyFile = strings.TrimSpace(o.sshPublicKeyFile)
@@ -92,6 +99,13 @@ func (o *vmCreateOptions) validate() error {
 	if _, err := resource.ParseQuantity(o.diskSize); err != nil {
 		return fmt.Errorf("parse --disk-size %q: %w", o.diskSize, err)
 	}
+	if o.hasDataDisk() {
+		if _, err := resource.ParseQuantity(o.dataDiskSize); err != nil {
+			return fmt.Errorf("parse --data-disk-size %q: %w", o.dataDiskSize, err)
+		}
+	} else if o.dataStorageClassName != "" {
+		return fmt.Errorf("--data-storage-class requires --data-disk-size")
+	}
 	if o.sshPublicKeyFile != "" {
 		key, err := os.ReadFile(o.sshPublicKeyFile)
 		if err != nil {
@@ -104,6 +118,10 @@ func (o *vmCreateOptions) validate() error {
 	}
 
 	return nil
+}
+
+func (o vmCreateOptions) hasDataDisk() bool {
+	return o.dataDiskSize != ""
 }
 
 func (o *vmCreateOptions) parseNetworkReference() error {
@@ -154,16 +172,79 @@ func discoverVMCreateResources(ctx context.Context, client *harvesterclientset.C
 		return nil, fmt.Errorf("get StorageClass %q for VM image %s/%s: %w", storageClassName, image.Namespace, image.Name, err)
 	}
 
+	var dataStorageClass *storagev1.StorageClass
+	if opts.hasDataDisk() {
+		dataStorageClass, err = discoverDataDiskStorageClass(ctx, client, opts)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	network, err := discoverVMNetwork(ctx, client, opts)
 	if err != nil {
 		return nil, err
 	}
 
 	return &vmCreateResources{
-		image:        image,
-		storageClass: storageClass,
-		network:      network,
+		image:            image,
+		storageClass:     storageClass,
+		dataStorageClass: dataStorageClass,
+		network:          network,
 	}, nil
+}
+
+func discoverDataDiskStorageClass(ctx context.Context, client *harvesterclientset.Clientset, opts vmCreateOptions) (*storagev1.StorageClass, error) {
+	if opts.dataStorageClassName != "" {
+		storageClass, err := client.StorageV1().
+			StorageClasses().
+			Get(ctx, opts.dataStorageClassName, metav1.GetOptions{})
+		if err != nil {
+			return nil, fmt.Errorf("get data disk StorageClass %q: %w", opts.dataStorageClassName, err)
+		}
+		return storageClass, nil
+	}
+
+	storageClass, err := defaultStorageClass(ctx, client)
+	if err != nil {
+		return nil, err
+	}
+	return storageClass, nil
+}
+
+func defaultStorageClass(ctx context.Context, client *harvesterclientset.Clientset) (*storagev1.StorageClass, error) {
+	storageClasses, err := client.StorageV1().
+		StorageClasses().
+		List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("list StorageClasses to find default data disk StorageClass: %w", err)
+	}
+
+	for i := range storageClasses.Items {
+		storageClass := &storageClasses.Items[i]
+		if isDefaultStorageClass(storageClass) {
+			return storageClass, nil
+		}
+	}
+
+	for _, candidate := range []string{"harvester-longhorn", "longhorn"} {
+		for i := range storageClasses.Items {
+			storageClass := &storageClasses.Items[i]
+			if storageClass.Name == candidate {
+				return storageClass, nil
+			}
+		}
+	}
+
+	if len(storageClasses.Items) == 1 {
+		return &storageClasses.Items[0], nil
+	}
+
+	return nil, fmt.Errorf("could not choose a data disk StorageClass automatically; set --data-storage-class")
+}
+
+func isDefaultStorageClass(storageClass *storagev1.StorageClass) bool {
+	return storageClass.Annotations[annotationDefaultStorageClass] == "true" ||
+		storageClass.Annotations[annotationDefaultStorageClassB] == "true"
 }
 
 func discoverVMNetwork(ctx context.Context, client *harvesterclientset.Clientset, opts vmCreateOptions) (*cniv1.NetworkAttachmentDefinition, error) {
@@ -220,6 +301,9 @@ func buildVirtualMachine(opts vmCreateOptions, resources *vmCreateResources) (*k
 	rootDiskName := "rootdisk"
 	rootPVCName := rootDiskPVCName(opts.name)
 	rootBootOrder := uint(1)
+	dataDiskName := "datadisk"
+	dataPVCName := dataDiskPVCName(opts.name)
+	dataBootOrder := uint(2)
 	runStrategy := kubevirtv1.RunStrategyHalted
 	if opts.start {
 		runStrategy = kubevirtv1.RunStrategyRerunOnFailure
@@ -230,7 +314,7 @@ func buildVirtualMachine(opts vmCreateOptions, resources *vmCreateResources) (*k
 		labelVMName:    opts.name,
 	}
 
-	pvcOption := &harvesterbuilder.PersistentVolumeClaimOption{
+	rootPVCOption := &harvesterbuilder.PersistentVolumeClaimOption{
 		ImageID:          imageID(resources.image),
 		VolumeMode:       corev1.PersistentVolumeBlock,
 		AccessMode:       corev1.ReadWriteMany,
@@ -245,12 +329,21 @@ func buildVirtualMachine(opts vmCreateOptions, resources *vmCreateResources) (*k
 		CPUCores(opts.cpu).
 		Memory(opts.memory).
 		RunStrategy(runStrategy).
-		PVCDisk(rootDiskName, harvesterbuilder.DiskBusVirtio, false, false, rootBootOrder, opts.diskSize, rootPVCName, pvcOption).
+		PVCDisk(rootDiskName, harvesterbuilder.DiskBusVirtio, false, false, rootBootOrder, opts.diskSize, rootPVCName, rootPVCOption).
 		CloudInitDisk(harvesterbuilder.CloudInitDiskName, harvesterbuilder.DiskBusVirtio, false, 0, harvesterbuilder.CloudInitSource{
 			CloudInitType: harvesterbuilder.CloudInitTypeNoCloud,
 			UserData:      buildCloudInitUserData(opts),
 		}).
 		NetworkInterface("default", string(kubevirtv1.VirtIO), "", harvesterbuilder.NetworkInterfaceTypeMasquerade, "")
+
+	if opts.hasDataDisk() {
+		dataPVCOption := &harvesterbuilder.PersistentVolumeClaimOption{
+			VolumeMode:       corev1.PersistentVolumeBlock,
+			AccessMode:       corev1.ReadWriteMany,
+			StorageClassName: &resources.dataStorageClass.Name,
+		}
+		vmBuilder.PVCDisk(dataDiskName, harvesterbuilder.DiskBusVirtio, false, false, dataBootOrder, opts.dataDiskSize, dataPVCName, dataPVCOption)
+	}
 
 	if resources.network != nil {
 		networkName := resources.network.Name
@@ -330,7 +423,7 @@ func printVirtualMachineJSON(vm *kubevirtv1.VirtualMachine) error {
 	return nil
 }
 
-func printCreatedVMSummary(vm *kubevirtv1.VirtualMachine, resources *vmCreateResources) {
+func printCreatedVMSummary(vm *kubevirtv1.VirtualMachine, resources *vmCreateResources, opts vmCreateOptions) {
 	runStrategy := "<nil>"
 	if vm.Spec.RunStrategy != nil {
 		runStrategy = string(*vm.Spec.RunStrategy)
@@ -341,6 +434,10 @@ func printCreatedVMSummary(vm *kubevirtv1.VirtualMachine, resources *vmCreateRes
 	fmt.Printf("  Name: %s\n", vm.Name)
 	fmt.Printf("  Run strategy: %s\n", runStrategy)
 	fmt.Printf("  Root PVC: %s\n", rootDiskPVCName(vm.Name))
+	if opts.hasDataDisk() {
+		fmt.Printf("  Data PVC: %s\n", dataDiskPVCName(vm.Name))
+		fmt.Printf("  Data StorageClass: %s\n", resources.dataStorageClass.Name)
+	}
 	fmt.Printf("  Image ID: %s\n", imageID(resources.image))
 }
 
@@ -350,4 +447,8 @@ func imageID(image *harvesterv1.VirtualMachineImage) string {
 
 func rootDiskPVCName(vmName string) string {
 	return fmt.Sprintf("%s-rootdisk", vmName)
+}
+
+func dataDiskPVCName(vmName string) string {
+	return fmt.Sprintf("%s-datadisk", vmName)
 }
