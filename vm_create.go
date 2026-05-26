@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 
 	harvesterv1 "github.com/harvester/harvester/pkg/apis/harvesterhci.io/v1beta1"
@@ -31,6 +32,8 @@ type vmCreateOptions struct {
 	cpu              int
 	memory           string
 	diskSize         string
+	username         string
+	password         string
 	sshPublicKeyFile string
 	start            bool
 	dryRun           bool
@@ -49,6 +52,7 @@ func (o *vmCreateOptions) validate() error {
 	o.imageNamespace = strings.TrimSpace(o.imageNamespace)
 	o.memory = strings.TrimSpace(o.memory)
 	o.diskSize = strings.TrimSpace(o.diskSize)
+	o.username = strings.TrimSpace(o.username)
 	o.sshPublicKeyFile = strings.TrimSpace(o.sshPublicKeyFile)
 
 	if o.name == "" {
@@ -62,6 +66,12 @@ func (o *vmCreateOptions) validate() error {
 	}
 	if o.imageNamespace == "" {
 		o.imageNamespace = o.namespace
+	}
+	if o.username == "" {
+		return fmt.Errorf("--username cannot be empty")
+	}
+	if strings.ContainsAny(o.username, " \t\n:") {
+		return fmt.Errorf("--username cannot contain whitespace or ':'")
 	}
 	if o.cpu < 1 {
 		return fmt.Errorf("--cpu must be 1 or greater")
@@ -255,7 +265,7 @@ func buildVirtualMachine(opts vmCreateOptions, resources *vmCreateResources) (*k
 							Name: cloudInitDiskName,
 							VolumeSource: kubevirtv1.VolumeSource{
 								CloudInitNoCloud: &kubevirtv1.CloudInitNoCloudSource{
-									UserData: buildCloudInitUserData(opts.sshPublicKey),
+									UserData: buildCloudInitUserData(opts),
 								},
 							},
 						},
@@ -317,12 +327,55 @@ func marshalVolumeClaimTemplates(entries []volumeClaimTemplateEntry) (string, er
 	return string(data), nil
 }
 
-func buildCloudInitUserData(sshPublicKey string) string {
-	if sshPublicKey == "" {
-		return "#cloud-config\n"
+func buildCloudInitUserData(opts vmCreateOptions) string {
+	var builder strings.Builder
+
+	builder.WriteString("#cloud-config\n")
+	builder.WriteString("package_update: true\n")
+	builder.WriteString("packages:\n")
+	builder.WriteString("  - qemu-guest-agent\n")
+	builder.WriteString("runcmd:\n")
+	builder.WriteString("  - [ systemctl, enable, --now, qemu-guest-agent ]\n")
+
+	if opts.sshPublicKey == "" && opts.password == "" {
+		return builder.String()
 	}
 
-	return fmt.Sprintf("#cloud-config\nssh_authorized_keys:\n  - %s\n", sshPublicKey)
+	builder.WriteString("users:\n")
+	builder.WriteString("  - name: ")
+	builder.WriteString(strconv.Quote(opts.username))
+	builder.WriteString("\n")
+	builder.WriteString("    groups: sudo\n")
+	builder.WriteString("    shell: /bin/bash\n")
+	builder.WriteString("    sudo: ALL=(ALL) NOPASSWD:ALL\n")
+
+	if opts.sshPublicKey != "" {
+		builder.WriteString("    ssh_authorized_keys:\n")
+		builder.WriteString("      - ")
+		builder.WriteString(strconv.Quote(opts.sshPublicKey))
+		builder.WriteString("\n")
+	}
+
+	if opts.password == "" {
+		builder.WriteString("    lock_passwd: true\n")
+		builder.WriteString("ssh_pwauth: false\n")
+		return builder.String()
+	}
+
+	builder.WriteString("    lock_passwd: false\n")
+	builder.WriteString("ssh_pwauth: true\n")
+	builder.WriteString("chpasswd:\n")
+	builder.WriteString("  expire: false\n")
+	builder.WriteString("  users:\n")
+	builder.WriteString("    - name: ")
+	builder.WriteString(strconv.Quote(opts.username))
+	builder.WriteString("\n")
+	builder.WriteString("      password: ")
+	builder.WriteString(strconv.Quote(opts.password))
+	builder.WriteString("\n")
+	builder.WriteString("      type: text\n")
+
+	return builder.String()
 }
 
 func printVirtualMachineJSON(vm *kubevirtv1.VirtualMachine) error {

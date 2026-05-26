@@ -122,6 +122,8 @@ func handleVMCreate(args []string, kubeconfig string) error {
 	flags.IntVar(&opts.cpu, "cpu", 1, "number of CPU cores")
 	flags.StringVar(&opts.memory, "memory", "1Gi", "VM memory limit")
 	flags.StringVar(&opts.diskSize, "disk-size", "10Gi", "root disk size")
+	flags.StringVar(&opts.username, "username", "ubuntu", "guest OS username to configure through cloud-init")
+	flags.StringVar(&opts.password, "password", "", "guest OS password; when set, cloud-init enables SSH password login")
 	flags.StringVar(&opts.sshPublicKeyFile, "ssh-public-key-file", "", "path to an SSH public key for cloud-init")
 	flags.BoolVar(&opts.start, "start", false, "start the VM after creation")
 	flags.BoolVar(&opts.dryRun, "dry-run", false, "print the VM object without creating it")
